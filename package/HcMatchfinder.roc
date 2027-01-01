@@ -128,7 +128,7 @@ HcMatchfinder := [].{
 					Ok(next) => next
 					Err(_) => crash "HcMatchfinder.skip_bytes: tab2 index out of bounds"
 				}
-				$in_next = $in_next.plus_wrap(1)
+				$in_next = $in_next + 1
 				next_hashseq = U32.from_le_bytes(input, $in_next) ?? 0
 				$hash3 = Matchfinder.lz_hash(next_hashseq.bitwise_and(0xFFFFFF), HcMatchfinder.hash3_order)
 				$hash4 = Matchfinder.lz_hash(next_hashseq, HcMatchfinder.hash4_order)

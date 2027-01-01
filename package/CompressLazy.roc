@@ -290,8 +290,12 @@ CompressLazy := [].{
 		# the run terminator, and clearing the list afterwards keeps the capacity.
 		var $seqs = List.with_capacity(CompressLazy.seq_store_length + 1)
 
-		var $blocking = 1.U64
-		while $blocking == 1 {
+		var $blocking = True
+		# Nothing in this loop's own body counts up or down, so this counter is what
+		# shows it ends: a checked step cannot be taken forever.
+		var $blocks = 0.U64
+		while $blocking {
+			$blocks = $blocks + 1
 			in_block_begin = $in_next
 			in_max_block_end = CompressLazy.choose_max_block_end(
 				$in_next,
@@ -329,8 +333,12 @@ CompressLazy := [].{
 			# window base never passes the cursor, and every run length and symbol
 			# count stays below the block length, so a checked add or subtract here
 			# would only put an overflow branch on every position.
-			var $in_block = 1.U64
-			while $in_block == 1 {
+			var $in_block = True
+			# Nothing in this loop's own body counts up or down, so this counter is what
+			# shows it ends: a checked step cannot be taken forever.
+			var $rounds = 0.U64
+			while $in_block {
+				$rounds = $rounds + 1
 				remaining = in_end.minus_wrap($in_next)
 				if remaining < DeflateTables.max_match_len {
 					$max_len = remaining
@@ -415,11 +423,11 @@ CompressLazy := [].{
 						seq4 = U32.from_le_bytes(input, $in_next) ?? 0
 						var $node4 = cur_node4
 						var $depth = params.max_search_depth
-						var $done = 0.U64
+						var $done = False
 
 						if $best_len < 4 {
 							if cur_node3.to_u64() <= cur_pos {
-								$done = 1
+								$done = True
 							} else {
 								if $best_len < 3 {
 									match_at = Matchfinder.node_index($base, cur_node3)
@@ -433,7 +441,7 @@ CompressLazy := [].{
 								}
 
 								if $node4.to_u64() <= cur_pos {
-									$done = 1
+									$done = True
 								} else {
 									# Walk the chain until four bytes agree.
 									var $found_at = 0.U64
@@ -445,25 +453,25 @@ CompressLazy := [].{
 										} else {
 										}
 										$node4 = List.get($mf, $node4.to_u64().bitwise_and(32767)) ?? 0
-										$depth = $depth.minus_wrap(1)
-										if $node4.to_u64() <= cur_pos or $depth == 0 {
-											$done = 1
+										if $node4.to_u64() <= cur_pos or $depth <= 1 {
+											$done = True
 											break
 										} else {
+											$depth = $depth - 1
 										}
 									}
 
-									if $done == 0 {
+									if !$done {
 										$best_match_at = $found_at
 										$best_len = Matchfinder.lz_extend(input, $in_next, $found_at, 4, $max_len)
 										if $best_len >= $nice_len {
-											$done = 1
+											$done = True
 										} else {
 											$node4 = List.get($mf, $node4.to_u64().bitwise_and(32767)) ?? 0
-											$depth = $depth.minus_wrap(1)
-											if $node4.to_u64() <= cur_pos or $depth == 0 {
-												$done = 1
+											if $node4.to_u64() <= cur_pos or $depth <= 1 {
+												$done = True
 											} else {
+												$depth = $depth - 1
 											}
 										}
 									} else {
@@ -472,13 +480,13 @@ CompressLazy := [].{
 							}
 						} else {
 							if $node4.to_u64() <= cur_pos or $best_len >= $nice_len {
-								$done = 1
+								$done = True
 							} else {
 							}
 						}
 
 						# Now look only for matches longer than the one in hand.
-						while $done == 0 {
+						while !$done {
 							var $cand_at = 0.U64
 							# The four bytes ending just past the current best length are
 							# what a longer match must agree on. The best length holds for
@@ -497,35 +505,33 @@ CompressLazy := [].{
 								} else {
 								}
 								$node4 = List.get($mf, $node4.to_u64().bitwise_and(32767)) ?? 0
-								$depth = $depth.minus_wrap(1)
-								if $node4.to_u64() <= cur_pos or $depth == 0 {
-									$done = 1
+								if $node4.to_u64() <= cur_pos or $depth <= 1 {
+									$done = True
 									break
 								} else {
+									$depth = $depth - 1
 								}
 							}
 
-							if $done == 0 {
-								len = Matchfinder.lz_extend(input, $in_next, $cand_at, 4, $max_len)
-								if len > $best_len {
-									$best_len = len
-									$best_match_at = $cand_at
-									if $best_len >= $nice_len {
-										$done = 1
-									} else {
-									}
-								} else {
-								}
-								if $done == 0 {
-									$node4 = List.get($mf, $node4.to_u64().bitwise_and(32767)) ?? 0
-									$depth = $depth.minus_wrap(1)
-									if $node4.to_u64() <= cur_pos or $depth == 0 {
-										$done = 1
-									} else {
-									}
+							if $done {
+								break
+							} else {
+							}
+							len = Matchfinder.lz_extend(input, $in_next, $cand_at, 4, $max_len)
+							if len > $best_len {
+								$best_len = len
+								$best_match_at = $cand_at
+								if $best_len >= $nice_len {
+									break
 								} else {
 								}
 							} else {
+							}
+							$node4 = List.get($mf, $node4.to_u64().bitwise_and(32767)) ?? 0
+							if $node4.to_u64() <= cur_pos or $depth <= 1 {
+								break
+							} else {
+								$depth = $depth - 1
 							}
 						}
 
@@ -535,7 +541,12 @@ CompressLazy := [].{
 						and ($found.length > DeflateTables.min_match_len or $found.offset <= 4096) {
 						$scanning = False
 					} else {
-						lit = (List.get(input, $in_next) ?? 0).to_u64()
+						# The cursor is an index into the input here, which is what lets the
+						# checked step below drop its overflow test.
+						lit = match List.get(input, $in_next) {
+							Ok(byte) => byte.to_u64()
+							Err(_) => crash "CompressLazy.compress_greedy: cursor past the input's end"
+						}
 						lit_count = (List.get($freqs_litlen, lit) ?? 0).plus_wrap(1)
 						$freqs_litlen = match List.set($freqs_litlen, lit, lit_count) {
 							Ok(next) => next
@@ -549,7 +560,7 @@ CompressLazy := [].{
 						}
 						$num_new_observations = $num_new_observations.plus_wrap(1)
 						$litrunlen = $litrunlen.plus_wrap(1)
-						$in_next = $in_next.plus_wrap(1)
+						$in_next = $in_next + 1
 						# The scan also stops where the block-split check below
 						# would run, under exactly its conditions (libdeflate's
 						# `ready_to_check_block`). Stopping on the observation
@@ -638,7 +649,7 @@ CompressLazy := [].{
 								Ok(next) => next
 								Err(_) => crash "CompressLazy.compress_greedy: mf index out of bounds"
 							}
-							$skip_at = $skip_at.plus_wrap(1)
+							$skip_at = $skip_at + 1
 							$skip_node = $skip_node.plus_wrap(1)
 							skip_hashseq = U32.from_le_bytes(input, $skip_at) ?? 0
 							$nh3 = Matchfinder.lz_hash(skip_hashseq.bitwise_and(0xFFFFFF), HcMatchfinder.hash3_order)
@@ -652,12 +663,12 @@ CompressLazy := [].{
 				}
 
 				if $in_next >= in_max_block_end or List.len($seqs) >= CompressLazy.seq_store_length {
-					$in_block = 0
+					$in_block = False
 				} else if $num_new_observations >= CompressLazy.observations_per_block_check
 					and $in_next.minus_wrap(in_block_begin) >= CompressLazy.min_block_length
 					and in_end.minus_wrap($in_next) >= CompressLazy.min_block_length {
 					if CompressLazy.do_end_block_check($new_observations, $observations, $num_new_observations, $num_observations, $in_next.minus_wrap(in_block_begin)) == 1 {
-						$in_block = 0
+						$in_block = False
 					} else {
 						ms = CompressLazy.merge_observations($new_observations, $observations, $num_new_observations, $num_observations)
 						$new_observations = ms.new_observations
@@ -727,7 +738,7 @@ CompressLazy := [].{
 			$s_offset_codewords = flushed.static_offset_codewords
 
 			if $in_next == in_end {
-				$blocking = 0
+				$blocking = False
 			} else {
 			}
 		}
@@ -769,8 +780,8 @@ CompressLazy := [].{
 		# the run terminator, and clearing the list afterwards keeps the capacity.
 		var $seqs = List.with_capacity(CompressLazy.seq_store_length + 1)
 
-		var $blocking = 1.U64
-		while $blocking == 1 {
+		var $blocking = True
+		while $blocking {
 			# Starting a new block.
 			in_block_begin = $in_next
 			in_max_block_end = CompressLazy.choose_max_block_end(
@@ -807,8 +818,13 @@ CompressLazy := [].{
 			# window base never passes the cursor, and every run length and symbol
 			# count stays below the block length, so a checked add or subtract here
 			# would only put an overflow branch on every position.
-			var $in_block = 1.U64
-			while $in_block == 1 {
+			while True {
+				# The cursor is an index into the input at the start of every round, which
+				# is what lets the checked cursor steps below drop their overflow tests.
+				if $in_next >= in_end {
+					crash "CompressLazy.compress: cursor past the input's end"
+				} else {
+				}
 				# Revise the minimum match length once enough of the block has
 				# been seen for its own literal distribution to mean something.
 				if $in_next >= $next_recalc_min_len {
@@ -879,11 +895,11 @@ CompressLazy := [].{
 					seq4_s = U32.from_le_bytes(input, $in_next) ?? 0
 					var $node4_s = cur_node4
 					var $depth_s = params.max_search_depth
-					var $done_s = 0.U64
+					var $done_s = False
 
 					if $best_len_s < 4 {
 						if cur_node3.to_u64() <= cur_pos {
-							$done_s = 1
+							$done_s = True
 						} else {
 							if $best_len_s < 3 {
 								match_at_s = Matchfinder.node_index($base, cur_node3)
@@ -897,7 +913,7 @@ CompressLazy := [].{
 							}
 
 							if $node4_s.to_u64() <= cur_pos {
-								$done_s = 1
+								$done_s = True
 							} else {
 								# Walk the chain until four bytes agree.
 								var $found_at_s = 0.U64
@@ -909,25 +925,25 @@ CompressLazy := [].{
 									} else {
 									}
 									$node4_s = List.get($mf, $node4_s.to_u64().bitwise_and(32767)) ?? 0
-									$depth_s = $depth_s.minus_wrap(1)
-									if $node4_s.to_u64() <= cur_pos or $depth_s == 0 {
-										$done_s = 1
+									if $node4_s.to_u64() <= cur_pos or $depth_s <= 1 {
+										$done_s = True
 										break
 									} else {
+										$depth_s = $depth_s - 1
 									}
 								}
 
-								if $done_s == 0 {
+								if !$done_s {
 									$best_match_at_s = $found_at_s
 									$best_len_s = Matchfinder.lz_extend(input, $in_next, $found_at_s, 4, $max_len)
 									if $best_len_s >= $nice_len {
-										$done_s = 1
+										$done_s = True
 									} else {
 										$node4_s = List.get($mf, $node4_s.to_u64().bitwise_and(32767)) ?? 0
-										$depth_s = $depth_s.minus_wrap(1)
-										if $node4_s.to_u64() <= cur_pos or $depth_s == 0 {
-											$done_s = 1
+										if $node4_s.to_u64() <= cur_pos or $depth_s <= 1 {
+											$done_s = True
 										} else {
+											$depth_s = $depth_s - 1
 										}
 									}
 								} else {
@@ -936,13 +952,13 @@ CompressLazy := [].{
 						}
 					} else {
 						if $node4_s.to_u64() <= cur_pos or $best_len_s >= $nice_len {
-							$done_s = 1
+							$done_s = True
 						} else {
 						}
 					}
 
 					# Now look only for matches longer than the one in hand.
-					while $done_s == 0 {
+					while !$done_s {
 						var $cand_at_s = 0.U64
 						while True {
 							match_at_s = Matchfinder.node_index($base, $node4_s)
@@ -959,35 +975,33 @@ CompressLazy := [].{
 							} else {
 							}
 							$node4_s = List.get($mf, $node4_s.to_u64().bitwise_and(32767)) ?? 0
-							$depth_s = $depth_s.minus_wrap(1)
-							if $node4_s.to_u64() <= cur_pos or $depth_s == 0 {
-								$done_s = 1
+							if $node4_s.to_u64() <= cur_pos or $depth_s <= 1 {
+								$done_s = True
 								break
 							} else {
+								$depth_s = $depth_s - 1
 							}
 						}
 
-						if $done_s == 0 {
-							len_s = Matchfinder.lz_extend(input, $in_next, $cand_at_s, 4, $max_len)
-							if len_s > $best_len_s {
-								$best_len_s = len_s
-								$best_match_at_s = $cand_at_s
-								if $best_len_s >= $nice_len {
-									$done_s = 1
-								} else {
-								}
-							} else {
-							}
-							if $done_s == 0 {
-								$node4_s = List.get($mf, $node4_s.to_u64().bitwise_and(32767)) ?? 0
-								$depth_s = $depth_s.minus_wrap(1)
-								if $node4_s.to_u64() <= cur_pos or $depth_s == 0 {
-									$done_s = 1
-								} else {
-								}
+						if $done_s {
+							break
+						} else {
+						}
+						len_s = Matchfinder.lz_extend(input, $in_next, $cand_at_s, 4, $max_len)
+						if len_s > $best_len_s {
+							$best_len_s = len_s
+							$best_match_at_s = $cand_at_s
+							if $best_len_s >= $nice_len {
+								break
 							} else {
 							}
 						} else {
+						}
+						$node4_s = List.get($mf, $node4_s.to_u64().bitwise_and(32767)) ?? 0
+						if $node4_s.to_u64() <= cur_pos or $depth_s <= 1 {
+							break
+						} else {
+							$depth_s = $depth_s - 1
 						}
 					}
 
@@ -996,7 +1010,9 @@ CompressLazy := [].{
 
 				if $found.length < $min_len
 					or ($found.length == DeflateTables.min_match_len and $found.offset > 8192) {
-					# No match worth taking, so emit a literal.
+					# No match worth taking, so emit a literal. The cursor is an
+					# index into the input here, which is what lets the checked step
+					# below drop its overflow test.
 					lit = (List.get(input, $in_next) ?? 0).to_u64()
 					lit_count = (List.get($freqs_litlen, lit) ?? 0).plus_wrap(1)
 					$freqs_litlen = match List.set($freqs_litlen, lit, lit_count) {
@@ -1011,22 +1027,20 @@ CompressLazy := [].{
 					}
 					$num_new_observations = $num_new_observations.plus_wrap(1)
 					$litrunlen = $litrunlen.plus_wrap(1)
-					$in_next = $in_next.plus_wrap(1)
+					$in_next = $in_next + 1
 				} else {
-					$in_next = $in_next.plus_wrap(1)
+					$in_next = $in_next + 1
 					var $cur_len = $found.length
 					var $cur_offset = $found.offset
 
 					# Hold the match while looking for a better one just ahead.
-					var $matching = 1.U64
-					while $matching == 1 {
-						var $emit = 0.U64
-						var $skip_after = 0.U64
+					var $skip_after = 0.U64
+					while True {
 
 						if $cur_len >= $nice_len {
 							# Long enough that looking further cannot pay.
-							$emit = 1
 							$skip_after = $cur_len.minus_wrap(1)
+							break
 						} else {
 							remaining1 = in_end.minus_wrap($in_next)
 							if remaining1 < DeflateTables.max_match_len {
@@ -1091,11 +1105,11 @@ CompressLazy := [].{
 								seq4_n = U32.from_le_bytes(input, $in_next) ?? 0
 								var $node4_n = cur_node4
 								var $depth_n = params.max_search_depth.shr_zf_wrap(1)
-								var $done_n = 0.U64
+								var $done_n = False
 
 								if $best_len_n < 4 {
 									if cur_node3.to_u64() <= cur_pos {
-										$done_n = 1
+										$done_n = True
 									} else {
 										if $best_len_n < 3 {
 											match_at_n = Matchfinder.node_index($base, cur_node3)
@@ -1109,7 +1123,7 @@ CompressLazy := [].{
 										}
 
 										if $node4_n.to_u64() <= cur_pos {
-											$done_n = 1
+											$done_n = True
 										} else {
 											# Walk the chain until four bytes agree.
 											var $found_at_n = 0.U64
@@ -1121,25 +1135,25 @@ CompressLazy := [].{
 												} else {
 												}
 												$node4_n = List.get($mf, $node4_n.to_u64().bitwise_and(32767)) ?? 0
-												$depth_n = $depth_n.minus_wrap(1)
-												if $node4_n.to_u64() <= cur_pos or $depth_n == 0 {
-													$done_n = 1
+												if $node4_n.to_u64() <= cur_pos or $depth_n <= 1 {
+													$done_n = True
 													break
 												} else {
+													$depth_n = $depth_n - 1
 												}
 											}
 
-											if $done_n == 0 {
+											if !$done_n {
 												$best_match_at_n = $found_at_n
 												$best_len_n = Matchfinder.lz_extend(input, $in_next, $found_at_n, 4, $max_len)
 												if $best_len_n >= $nice_len {
-													$done_n = 1
+													$done_n = True
 												} else {
 													$node4_n = List.get($mf, $node4_n.to_u64().bitwise_and(32767)) ?? 0
-													$depth_n = $depth_n.minus_wrap(1)
-													if $node4_n.to_u64() <= cur_pos or $depth_n == 0 {
-														$done_n = 1
+													if $node4_n.to_u64() <= cur_pos or $depth_n <= 1 {
+														$done_n = True
 													} else {
+														$depth_n = $depth_n - 1
 													}
 												}
 											} else {
@@ -1148,13 +1162,13 @@ CompressLazy := [].{
 									}
 								} else {
 									if $node4_n.to_u64() <= cur_pos or $best_len_n >= $nice_len {
-										$done_n = 1
+										$done_n = True
 									} else {
 									}
 								}
 
 								# Now look only for matches longer than the one in hand.
-								while $done_n == 0 {
+								while !$done_n {
 									var $cand_at_n = 0.U64
 									while True {
 										match_at_n = Matchfinder.node_index($base, $node4_n)
@@ -1171,41 +1185,39 @@ CompressLazy := [].{
 										} else {
 										}
 										$node4_n = List.get($mf, $node4_n.to_u64().bitwise_and(32767)) ?? 0
-										$depth_n = $depth_n.minus_wrap(1)
-										if $node4_n.to_u64() <= cur_pos or $depth_n == 0 {
-											$done_n = 1
+										if $node4_n.to_u64() <= cur_pos or $depth_n <= 1 {
+											$done_n = True
 											break
 										} else {
+											$depth_n = $depth_n - 1
 										}
 									}
 
-									if $done_n == 0 {
-										len_n = Matchfinder.lz_extend(input, $in_next, $cand_at_n, 4, $max_len)
-										if len_n > $best_len_n {
-											$best_len_n = len_n
-											$best_match_at_n = $cand_at_n
-											if $best_len_n >= $nice_len {
-												$done_n = 1
-											} else {
-											}
-										} else {
-										}
-										if $done_n == 0 {
-											$node4_n = List.get($mf, $node4_n.to_u64().bitwise_and(32767)) ?? 0
-											$depth_n = $depth_n.minus_wrap(1)
-											if $node4_n.to_u64() <= cur_pos or $depth_n == 0 {
-												$done_n = 1
-											} else {
-											}
+									if $done_n {
+										break
+									} else {
+									}
+									len_n = Matchfinder.lz_extend(input, $in_next, $cand_at_n, 4, $max_len)
+									if len_n > $best_len_n {
+										$best_len_n = len_n
+										$best_match_at_n = $cand_at_n
+										if $best_len_n >= $nice_len {
+											break
 										} else {
 										}
 									} else {
+									}
+									$node4_n = List.get($mf, $node4_n.to_u64().bitwise_and(32767)) ?? 0
+									if $node4_n.to_u64() <= cur_pos or $depth_n <= 1 {
+										break
+									} else {
+										$depth_n = $depth_n - 1
 									}
 								}
 
 								$nxt = { length: $best_len_n, offset: $in_next.minus_wrap($best_match_at_n) }
 							}
-							$in_next = $in_next.plus_wrap(1)
+							$in_next = $in_next + 1
 
 							better = $nxt.length >= $cur_len
 								and $nxt.length.to_i64_wrap().minus_wrap($cur_len.to_i64_wrap()).times_wrap(4)
@@ -1292,11 +1304,11 @@ CompressLazy := [].{
 									seq4_m = U32.from_le_bytes(input, $in_next) ?? 0
 									var $node4_m = cur_node4
 									var $depth_m = params.max_search_depth.shr_zf_wrap(2)
-									var $done_m = 0.U64
+									var $done_m = False
 
 									if $best_len_m < 4 {
 										if cur_node3.to_u64() <= cur_pos {
-											$done_m = 1
+											$done_m = True
 										} else {
 											if $best_len_m < 3 {
 												match_at_m = Matchfinder.node_index($base, cur_node3)
@@ -1310,7 +1322,7 @@ CompressLazy := [].{
 											}
 
 											if $node4_m.to_u64() <= cur_pos {
-												$done_m = 1
+												$done_m = True
 											} else {
 												# Walk the chain until four bytes agree.
 												var $found_at_m = 0.U64
@@ -1322,25 +1334,25 @@ CompressLazy := [].{
 													} else {
 													}
 													$node4_m = List.get($mf, $node4_m.to_u64().bitwise_and(32767)) ?? 0
-													$depth_m = $depth_m.minus_wrap(1)
-													if $node4_m.to_u64() <= cur_pos or $depth_m == 0 {
-														$done_m = 1
+													if $node4_m.to_u64() <= cur_pos or $depth_m <= 1 {
+														$done_m = True
 														break
 													} else {
+														$depth_m = $depth_m - 1
 													}
 												}
 
-												if $done_m == 0 {
+												if !$done_m {
 													$best_match_at_m = $found_at_m
 													$best_len_m = Matchfinder.lz_extend(input, $in_next, $found_at_m, 4, $max_len)
 													if $best_len_m >= $nice_len {
-														$done_m = 1
+														$done_m = True
 													} else {
 														$node4_m = List.get($mf, $node4_m.to_u64().bitwise_and(32767)) ?? 0
-														$depth_m = $depth_m.minus_wrap(1)
-														if $node4_m.to_u64() <= cur_pos or $depth_m == 0 {
-															$done_m = 1
+														if $node4_m.to_u64() <= cur_pos or $depth_m <= 1 {
+															$done_m = True
 														} else {
+															$depth_m = $depth_m - 1
 														}
 													}
 												} else {
@@ -1349,13 +1361,13 @@ CompressLazy := [].{
 										}
 									} else {
 										if $node4_m.to_u64() <= cur_pos or $best_len_m >= $nice_len {
-											$done_m = 1
+											$done_m = True
 										} else {
 										}
 									}
 
 									# Now look only for matches longer than the one in hand.
-									while $done_m == 0 {
+									while !$done_m {
 										var $cand_at_m = 0.U64
 										while True {
 											match_at_m = Matchfinder.node_index($base, $node4_m)
@@ -1372,41 +1384,39 @@ CompressLazy := [].{
 											} else {
 											}
 											$node4_m = List.get($mf, $node4_m.to_u64().bitwise_and(32767)) ?? 0
-											$depth_m = $depth_m.minus_wrap(1)
-											if $node4_m.to_u64() <= cur_pos or $depth_m == 0 {
-												$done_m = 1
+											if $node4_m.to_u64() <= cur_pos or $depth_m <= 1 {
+												$done_m = True
 												break
 											} else {
+												$depth_m = $depth_m - 1
 											}
 										}
 
-										if $done_m == 0 {
-											len_m = Matchfinder.lz_extend(input, $in_next, $cand_at_m, 4, $max_len)
-											if len_m > $best_len_m {
-												$best_len_m = len_m
-												$best_match_at_m = $cand_at_m
-												if $best_len_m >= $nice_len {
-													$done_m = 1
-												} else {
-												}
-											} else {
-											}
-											if $done_m == 0 {
-												$node4_m = List.get($mf, $node4_m.to_u64().bitwise_and(32767)) ?? 0
-												$depth_m = $depth_m.minus_wrap(1)
-												if $node4_m.to_u64() <= cur_pos or $depth_m == 0 {
-													$done_m = 1
-												} else {
-												}
+										if $done_m {
+											break
+										} else {
+										}
+										len_m = Matchfinder.lz_extend(input, $in_next, $cand_at_m, 4, $max_len)
+										if len_m > $best_len_m {
+											$best_len_m = len_m
+											$best_match_at_m = $cand_at_m
+											if $best_len_m >= $nice_len {
+												break
 											} else {
 											}
 										} else {
+										}
+										$node4_m = List.get($mf, $node4_m.to_u64().bitwise_and(32767)) ?? 0
+										if $node4_m.to_u64() <= cur_pos or $depth_m <= 1 {
+											break
+										} else {
+											$depth_m = $depth_m - 1
 										}
 									}
 
 									$nxt2 = { length: $best_len_m, offset: $in_next.minus_wrap($best_match_at_m) }
 								}
-								$in_next = $in_next.plus_wrap(1)
+								$in_next = $in_next + 1
 
 								better2 = $nxt2.length >= $cur_len
 									and $nxt2.length.to_i64_wrap().minus_wrap($cur_len.to_i64_wrap()).times_wrap(4)
@@ -1445,107 +1455,103 @@ CompressLazy := [].{
 									$cur_len = $nxt2.length
 									$cur_offset = $nxt2.offset
 								} else {
-									$emit = 1
 									$skip_after = if $cur_len > 3 { $cur_len.minus_wrap(3) } else { 0 }
+									break
 								}
 							} else {
-								$emit = 1
 								$skip_after = $cur_len.minus_wrap(2)
+								break
 							}
 						}
+					}
 
-						if $emit == 1 {
-							length_slot = DeflateTables.length_slot($cur_len)
-							offset_slot = DeflateTables.offset_slot($cur_offset)
-							litlen_sym = DeflateTables.first_len_sym.plus_wrap(length_slot)
-							litlen_sym_count = (List.get($freqs_litlen, litlen_sym) ?? 0).plus_wrap(1)
-							$freqs_litlen = match List.set($freqs_litlen, litlen_sym, litlen_sym_count) {
-								Ok(next) => next
-								Err(_) => crash "CompressLazy.compress: freqs_litlen index out of bounds"
-							}
-							offset_slot_count = (List.get($freqs_offset, offset_slot) ?? 0).plus_wrap(1)
-							$freqs_offset = match List.set($freqs_offset, offset_slot, offset_slot_count) {
-								Ok(next) => next
-								Err(_) => crash "CompressLazy.compress: freqs_offset index out of bounds"
-							}
-							obs = if $cur_len >= 9 { 9 } else { 8 }
-							obs_count = (List.get($new_observations, obs) ?? 0).plus_wrap(1)
-							$new_observations = match List.set($new_observations, obs, obs_count) {
-								Ok(next) => next
-								Err(_) => crash "CompressLazy.compress: new_observations index out of bounds"
-							}
-							$num_new_observations = $num_new_observations.plus_wrap(1)
-							$seqs = List.append($seqs, {
-								litrunlen_and_length: $litrunlen.bitwise_or($cur_len.to_u32_wrap().shl_wrap(BlockOut.seq_length_shift)),
-								offset: $cur_offset.to_u16_wrap(),
-								offset_slot: offset_slot.to_u16_wrap(),
-							})
-							$litrunlen = 0
+					length_slot = DeflateTables.length_slot($cur_len)
+					offset_slot = DeflateTables.offset_slot($cur_offset)
+					litlen_sym = DeflateTables.first_len_sym.plus_wrap(length_slot)
+					litlen_sym_count = (List.get($freqs_litlen, litlen_sym) ?? 0).plus_wrap(1)
+					$freqs_litlen = match List.set($freqs_litlen, litlen_sym, litlen_sym_count) {
+						Ok(next) => next
+						Err(_) => crash "CompressLazy.compress: freqs_litlen index out of bounds"
+					}
+					offset_slot_count = (List.get($freqs_offset, offset_slot) ?? 0).plus_wrap(1)
+					$freqs_offset = match List.set($freqs_offset, offset_slot, offset_slot_count) {
+						Ok(next) => next
+						Err(_) => crash "CompressLazy.compress: freqs_offset index out of bounds"
+					}
+					obs = if $cur_len >= 9 { 9 } else { 8 }
+					obs_count = (List.get($new_observations, obs) ?? 0).plus_wrap(1)
+					$new_observations = match List.set($new_observations, obs, obs_count) {
+						Ok(next) => next
+						Err(_) => crash "CompressLazy.compress: new_observations index out of bounds"
+					}
+					$num_new_observations = $num_new_observations.plus_wrap(1)
+					$seqs = List.append($seqs, {
+						litrunlen_and_length: $litrunlen.bitwise_or($cur_len.to_u32_wrap().shl_wrap(BlockOut.seq_length_shift)),
+						offset: $cur_offset.to_u16_wrap(),
+						offset_slot: offset_slot.to_u16_wrap(),
+					})
+					$litrunlen = 0
 
-							if $skip_after > 0 {
-								skip_end = $in_next.plus_wrap($skip_after)
-								if in_end < 9
-									or in_end > List.len(input)
-									or skip_end.plus_wrap(5) > in_end
-									or skip_end.minus_wrap($base) > Matchfinder.window_size
-									or List.len($mf) < HcMatchfinder.table_size
-									or $nh3 >= HcMatchfinder.hash3_size
-									or $nh4 >= HcMatchfinder.hash4_size {
-									skipped = match HcMatchfinder.skip_bytes($mf, $base, $nh3, $nh4, input, $in_next, in_end, $skip_after) {
-										Ok(v) => v
-									}
-									$mf = skipped.tab
-									$base = skipped.in_cur_base
-									$nh3 = skipped.next_hash3
-									$nh4 = skipped.next_hash4
-								} else {
-									last_start = in_end - 5
-									skip_limit = if skip_end < last_start { skip_end } else { last_start }
-									var $skip_at = $in_next
-									# The node is carried already biased. The bias is one window, so masking
-									# the biased node gives the position's chain slot as well.
-									var $skip_node = $skip_at.minus_wrap($base).plus_wrap(Matchfinder.node_bias)
-									while $skip_at < skip_limit {
-										skip_node = $skip_node.to_u16_wrap()
-										prev_head = List.get($mf, HcMatchfinder.hash4_base.plus_wrap($nh4)) ?? 0
-										$mf = match List.set($mf, HcMatchfinder.hash3_base.plus_wrap($nh3), skip_node) {
-											Ok(next) => next
-											Err(_) => crash "CompressLazy.compress: mf index out of bounds"
-										}
-										$mf = match List.set($mf, $skip_node.bitwise_and(32767), prev_head) {
-											Ok(next) => next
-											Err(_) => crash "CompressLazy.compress: mf index out of bounds"
-										}
-										$mf = match List.set($mf, HcMatchfinder.hash4_base.plus_wrap($nh4), skip_node) {
-											Ok(next) => next
-											Err(_) => crash "CompressLazy.compress: mf index out of bounds"
-										}
-										$skip_at = $skip_at.plus_wrap(1)
-										$skip_node = $skip_node.plus_wrap(1)
-										skip_hashseq = U32.from_le_bytes(input, $skip_at) ?? 0
-										$nh3 = Matchfinder.lz_hash(skip_hashseq.bitwise_and(0xFFFFFF), HcMatchfinder.hash3_order)
-										$nh4 = Matchfinder.lz_hash(skip_hashseq, HcMatchfinder.hash4_order)
-									}
-								}
-								$in_next = $in_next.plus_wrap($skip_after)
-								$mf = List.prefetched($mf, HcMatchfinder.hash3_base.plus_wrap($nh3))
-								$mf = List.prefetched($mf, HcMatchfinder.hash4_base.plus_wrap($nh4))
-							} else {
+					if $skip_after > 0 {
+						skip_end = $in_next.plus_wrap($skip_after)
+						if in_end < 9
+							or in_end > List.len(input)
+							or skip_end.plus_wrap(5) > in_end
+							or skip_end.minus_wrap($base) > Matchfinder.window_size
+							or List.len($mf) < HcMatchfinder.table_size
+							or $nh3 >= HcMatchfinder.hash3_size
+							or $nh4 >= HcMatchfinder.hash4_size {
+							skipped = match HcMatchfinder.skip_bytes($mf, $base, $nh3, $nh4, input, $in_next, in_end, $skip_after) {
+								Ok(v) => v
 							}
-							$matching = 0
+							$mf = skipped.tab
+							$base = skipped.in_cur_base
+							$nh3 = skipped.next_hash3
+							$nh4 = skipped.next_hash4
 						} else {
+							last_start = in_end - 5
+							skip_limit = if skip_end < last_start { skip_end } else { last_start }
+							var $skip_at = $in_next
+							# The node is carried already biased. The bias is one window, so masking
+							# the biased node gives the position's chain slot as well.
+							var $skip_node = $skip_at.minus_wrap($base).plus_wrap(Matchfinder.node_bias)
+							while $skip_at < skip_limit {
+								skip_node = $skip_node.to_u16_wrap()
+								prev_head = List.get($mf, HcMatchfinder.hash4_base.plus_wrap($nh4)) ?? 0
+								$mf = match List.set($mf, HcMatchfinder.hash3_base.plus_wrap($nh3), skip_node) {
+									Ok(next) => next
+									Err(_) => crash "CompressLazy.compress: mf index out of bounds"
+								}
+								$mf = match List.set($mf, $skip_node.bitwise_and(32767), prev_head) {
+									Ok(next) => next
+									Err(_) => crash "CompressLazy.compress: mf index out of bounds"
+								}
+								$mf = match List.set($mf, HcMatchfinder.hash4_base.plus_wrap($nh4), skip_node) {
+									Ok(next) => next
+									Err(_) => crash "CompressLazy.compress: mf index out of bounds"
+								}
+								$skip_at = $skip_at + 1
+								$skip_node = $skip_node.plus_wrap(1)
+								skip_hashseq = U32.from_le_bytes(input, $skip_at) ?? 0
+								$nh3 = Matchfinder.lz_hash(skip_hashseq.bitwise_and(0xFFFFFF), HcMatchfinder.hash3_order)
+								$nh4 = Matchfinder.lz_hash(skip_hashseq, HcMatchfinder.hash4_order)
+							}
 						}
+						$in_next = $in_next + $skip_after
+						$mf = List.prefetched($mf, HcMatchfinder.hash3_base.plus_wrap($nh3))
+						$mf = List.prefetched($mf, HcMatchfinder.hash4_base.plus_wrap($nh4))
+					} else {
 					}
 				}
 
 				# Time to end the block?
 				if $in_next >= in_max_block_end or List.len($seqs) >= CompressLazy.seq_store_length {
-					$in_block = 0
+					break
 				} else if $num_new_observations >= CompressLazy.observations_per_block_check
 					and $in_next.minus_wrap(in_block_begin) >= CompressLazy.min_block_length
 					and in_end.minus_wrap($in_next) >= CompressLazy.min_block_length {
 					if CompressLazy.do_end_block_check($new_observations, $observations, $num_new_observations, $num_observations, $in_next.minus_wrap(in_block_begin)) == 1 {
-						$in_block = 0
+						break
 					} else {
 						ms = CompressLazy.merge_observations($new_observations, $observations, $num_new_observations, $num_observations)
 						$new_observations = ms.new_observations
@@ -1617,7 +1623,7 @@ CompressLazy := [].{
 			$s_offset_codewords = flushed.static_offset_codewords
 
 			if $in_next == in_end {
-				$blocking = 0
+				$blocking = False
 			} else {
 			}
 		}

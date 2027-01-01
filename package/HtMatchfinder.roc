@@ -192,7 +192,7 @@ HtMatchfinder := [].{
 					Err(_) => crash "HtMatchfinder.skip_bytes: tab1 index out of bounds"
 				}
 
-				$in_next = $in_next.plus_wrap(1)
+				$in_next = $in_next + 1
 				$hash = Matchfinder.lz_hash(U32.from_le_bytes(input, $in_next) ?? 0, HtMatchfinder.hash_order)
 				$node = $node.plus_wrap(1)
 			}

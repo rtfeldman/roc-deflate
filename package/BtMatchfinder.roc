@@ -176,9 +176,9 @@ BtMatchfinder := [].{
 		var $best_gt_len = 0.U64
 		var $len = 0.U64
 		var $best_len = 3.U64
-		var $walking = 1.U64
+		var $walking = True
 
-		while $walking == 1 {
+		while $walking {
 			match_at = Matchfinder.node_index(in_base, $node)
 
 			if (List.get(input, match_at.plus_wrap($len)) ?? 0) == (List.get(input, in_next.plus_wrap($len)) ?? 0) {
@@ -208,7 +208,7 @@ BtMatchfinder := [].{
 							Ok(next) => next
 							Err(_) => crash "BtMatchfinder.get_matches: child index out of bounds"
 						}
-						$walking = 0
+						$walking = False
 					} else {
 					}
 				} else {
@@ -216,7 +216,7 @@ BtMatchfinder := [].{
 			} else {
 			}
 
-			if $walking == 1 {
+			if $walking {
 				ns = $node.to_u64().bitwise_and(32767).times_wrap(2)
 				if (List.get(input, match_at.plus_wrap($len)) ?? 0) < (List.get(input, in_next.plus_wrap($len)) ?? 0) {
 					# This node sorts before the current position, so it and its
@@ -256,7 +256,7 @@ BtMatchfinder := [].{
 						Ok(next) => next
 						Err(_) => crash "BtMatchfinder.get_matches: child index out of bounds"
 					}
-					$walking = 0
+					$walking = False
 				} else {
 				}
 			} else {
@@ -339,9 +339,9 @@ BtMatchfinder := [].{
 		var $best_lt_len = 0.U64
 		var $best_gt_len = 0.U64
 		var $len = 0.U64
-		var $walking = 1.U64
+		var $walking = True
 
-		while $walking == 1 {
+		while $walking {
 			match_at = Matchfinder.node_index(in_base, $node)
 
 			if (List.get(input, match_at.plus_wrap($len)) ?? 0) == (List.get(input, in_next.plus_wrap($len)) ?? 0) {
@@ -358,13 +358,13 @@ BtMatchfinder := [].{
 						Ok(next) => next
 						Err(_) => crash "BtMatchfinder.skip_byte: child index out of bounds"
 					}
-					$walking = 0
+					$walking = False
 				} else {
 				}
 			} else {
 			}
 
-			if $walking == 1 {
+			if $walking {
 				ns = $node.to_u64().bitwise_and(32767).times_wrap(2)
 				if (List.get(input, match_at.plus_wrap($len)) ?? 0) < (List.get(input, in_next.plus_wrap($len)) ?? 0) {
 					$child = match List.set($child, $pending_lt, $node) {
@@ -402,7 +402,7 @@ BtMatchfinder := [].{
 						Ok(next) => next
 						Err(_) => crash "BtMatchfinder.skip_byte: child index out of bounds"
 					}
-					$walking = 0
+					$walking = False
 				} else {
 				}
 			} else {

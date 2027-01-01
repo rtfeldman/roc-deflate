@@ -57,7 +57,11 @@ Inflate := [].{
 		var $static_loaded = False
 		var $static_litlen_mask = 0.U64
 
+		# Nothing in this loop's own body counts up or down, so this counter is what
+		# shows it ends: a checked step cannot be taken forever.
+		var $blocks = 0.U64
 		while $more_blocks {
+			$blocks = $blocks + 1
 			r0 = Inflate.refill(input, $in_next, $bitbuf, $bitsleft, $overread)?
 			$in_next = r0.in_next
 			$bitbuf = r0.bitbuf
@@ -460,8 +464,7 @@ Inflate := [].{
 		$count = List.get($len_counts, $len) ?? 0
 		var $cur_table_end = 1.U64.shl_wrap($len.to_u8_wrap())
 
-		var $filling_direct = True
-		while $filling_direct and $len <= table_bits {
+		while $len <= table_bits {
 			# All `count` codewords with length `len` bits.
 			while $count > 0 {
 				sym2 = (List.get($sorted_syms, $sorted_index) ?? 0).to_u64()
@@ -493,8 +496,17 @@ Inflate := [].{
 				$count = $count - 1
 			}
 			# Advance to the next codeword length, doubling the table.
-			var $advancing = True
-			while $advancing {
+			$len = $len + 1
+			if $len <= table_bits {
+				$table = match List.copy_range_within($table, $cur_table_end, 0, $cur_table_end) {
+					Ok(doubled_table) => doubled_table
+					Err(_) => return Err(CorruptData)
+				}
+				$cur_table_end = $cur_table_end.shl_wrap(1)
+			} else {}
+			$count = List.get($len_counts, $len) ?? 0
+			# Skip the lengths no codeword has.
+			while $count == 0 and $len <= $max_codeword_len {
 				$len = $len + 1
 				if $len <= table_bits {
 					$table = match List.copy_range_within($table, $cur_table_end, 0, $cur_table_end) {
@@ -504,13 +516,7 @@ Inflate := [].{
 					$cur_table_end = $cur_table_end.shl_wrap(1)
 				} else {}
 				$count = List.get($len_counts, $len) ?? 0
-				if $count != 0 or $len > $max_codeword_len {
-					$advancing = False
-				} else {}
 			}
-			if $len > table_bits {
-				$filling_direct = False
-			} else {}
 		}
 
 		# Codewords longer than `table_bits` go through subtables.
@@ -547,13 +553,15 @@ Inflate := [].{
 			$sorted_index = $sorted_index + 1
 			entry = Inflate.make_entry(decode_results, sym3, ($len - table_bits).to_u32_wrap())
 			var $i2 = $subtable_start + $codeword.shr_zf_wrap(table_bits.to_u8_wrap())
-			stride = 1.U64.shl_wrap(($len - table_bits).to_u8_wrap())
+			# The stride is a power of two, so at least one. Stepping by one and
+			# then by the rest is what shows the fill always moves forward.
+			stride_rest = 1.U64.shl_wrap(($len - table_bits).to_u8_wrap()).minus_wrap(1)
 			while $i2 < $cur_table_end {
 				$table = match List.set($table, $i2, entry) {
 					Ok(set_table) => set_table
 					Err(_) => return Err(CorruptData)
 				}
-				$i2 = $i2 + stride
+				$i2 = $i2 + 1 + stride_rest
 			}
 
 			if $codeword == 1.U64.shl_wrap($len.to_u8_wrap()) - 1 {
@@ -666,6 +674,8 @@ Inflate := [].{
 			$i = $i + 1
 		}
 
+		header_bits = $bitsleft
+		header_overread = $overread
 		precode_built = Inflate.build_decode_table(
 			$precode_lens,
 			19,
@@ -674,7 +684,7 @@ Inflate := [].{
 			7,
 			False,
 			List.repeat(0.U32, Inflate.precode_enough),
-		) ? |_| Inflate.bad_data($bitsleft, $overread)
+		) ? |_| Inflate.bad_data(header_bits, header_overread)
 		precode_table = precode_built.table
 		# Every precode lookup below masks with 127, so bounding the table
 		# once keeps the per-symbol reads in bounds.
@@ -715,7 +725,8 @@ Inflate := [].{
 					return Err(Inflate.bad_data($bitsleft, $overread))
 				} else {}
 				rep_val = List.get($lens, $n - 1) ?? 0
-				rep_count = 3 + $bitbuf.bitwise_and(3)
+				rep_extra = $bitbuf.bitwise_and(3)
+				rep_count = 3 + rep_extra
 				$bitbuf = $bitbuf.shr_zf_wrap(2)
 				$bitsleft = $bitsleft - 2
 				var $r = 0.U64
@@ -726,19 +737,19 @@ Inflate := [].{
 					}
 					$r = $r + 1
 				}
-				$n = $n + rep_count
+				$n = $n + 3 + rep_extra
 			} else if presym == 17 {
 				# Repeat zero 3-10 times.
-				rep_count = 3 + $bitbuf.bitwise_and(7)
+				rep_extra = $bitbuf.bitwise_and(7)
 				$bitbuf = $bitbuf.shr_zf_wrap(3)
 				$bitsleft = $bitsleft - 3
-				$n = $n + rep_count
+				$n = $n + 3 + rep_extra
 			} else {
 				# Repeat zero 11-138 times.
-				rep_count = 11 + $bitbuf.bitwise_and(127)
+				rep_extra = $bitbuf.bitwise_and(127)
 				$bitbuf = $bitbuf.shr_zf_wrap(7)
 				$bitsleft = $bitsleft - 7
-				$n = $n + rep_count
+				$n = $n + 11 + rep_extra
 			}
 		}
 
@@ -765,6 +776,17 @@ Inflate := [].{
 		out : List(U8),
 		litlen : List(U32),
 		offset : List(U32),
+	}
+
+	finish : U64, U64, U64, U64, List(U8), List(U32), List(U32) -> InflateResult
+	finish = |in_next, bitbuf, bitsleft, overread, out, litlen, offset| {
+		in_next,
+		bitbuf,
+		bitsleft: bitsleft.bitwise_and(255),
+		overread,
+		out,
+		litlen,
+		offset,
 	}
 
 	## Decode one Huffman block's symbols into the output. Ported from the
@@ -795,7 +817,6 @@ Inflate := [].{
 		var $bitsleft = bitsleft0
 		var $overread = overread0
 		var $out = out0
-		var $done = 0.U64
 
 		# Fast loop: decode several symbols per unguarded word refill,
 		# decoding ahead by one: every back edge refills and preloads the next
@@ -822,7 +843,7 @@ Inflate := [].{
 			$bitsleft = $bitsleft.bitwise_or(56)
 			$entry = (List.get(litlen_table, $bitbuf.bitwise_and(litlen_mask)) ?? 0)
 		} else {}
-		while $done == 0 and $in_next + 24 <= in_len {
+		while $in_next + 24 <= in_len {
 			var $saved_bitbuf = $bitbuf
 			$bitbuf = $bitbuf.shr_zf_wrap($entry.to_u8_wrap())
 			$bitsleft = $bitsleft.minus_wrap($entry.to_u64())
@@ -835,7 +856,6 @@ Inflate := [].{
 			# lets each next entry below be looked up before its refill: enough
 			# bits are always left for the index, and a refill only adds bits
 			# above them, so the lookup never waits on the refill.
-			var $pending = 1.U64
 			if $entry.bitwise_and(Inflate.huffdec_literal) != 0 {
 				$out = List.append($out, $entry.shr_zf_wrap(16).to_u8_wrap())
 				$entry = (List.get(litlen_table, $bitbuf.bitwise_and(litlen_mask)) ?? 0)
@@ -855,17 +875,16 @@ Inflate := [].{
 						$bitbuf = $bitbuf.bitwise_or(word3.shl_wrap($bitsleft.to_u8_wrap()))
 						$in_next = $in_next + 7 - $bitsleft.shr_zf_wrap(3).bitwise_and(7)
 						$bitsleft = $bitsleft.bitwise_or(56)
-						$pending = 0
+						continue
 					} else {}
 				} else {}
 			} else {}
 
-			if $pending == 1 and $entry.bitwise_and(Inflate.huffdec_exceptional) != 0 {
+			if $entry.bitwise_and(Inflate.huffdec_exceptional) != 0 {
 				if $entry.bitwise_and(Inflate.huffdec_end_of_block) != 0 {
-					$done = 1
-					$pending = 0
+					return Ok(Inflate.finish($in_next, $bitbuf, $bitsleft, $overread, $out, litlen_table, offset_table))
 				} else {
-					sub_mask = 1.U64.shl_wrap($entry.shr_zf_wrap(8).bitwise_and(63).to_u8_wrap()) - 1
+					sub_mask = (1.U64).shl_wrap($entry.shr_zf_wrap(8).bitwise_and(63).to_u8_wrap()) - 1
 					sub_index = $entry.shr_zf_wrap(16).to_u64() + $bitbuf.bitwise_and(sub_mask)
 					$entry = (List.get(litlen_table, sub_index) ?? 0)
 					$saved_bitbuf = $bitbuf
@@ -878,74 +897,71 @@ Inflate := [].{
 						$bitbuf = $bitbuf.bitwise_or(word_s.shl_wrap($bitsleft.to_u8_wrap()))
 						$in_next = $in_next + 7 - $bitsleft.shr_zf_wrap(3).bitwise_and(7)
 						$bitsleft = $bitsleft.bitwise_or(56)
-						$pending = 0
+						continue
 					} else if $entry.bitwise_and(Inflate.huffdec_end_of_block) != 0 {
-						$done = 1
-						$pending = 0
+						return Ok(Inflate.finish($in_next, $bitbuf, $bitsleft, $overread, $out, litlen_table, offset_table))
 					} else {}
 				}
 			} else {}
 
-			if $pending == 1 {
-				len_codeword_bits = $entry.shr_zf_wrap(8).bitwise_and(255).to_u8_wrap()
-				len_mask = 1.U64.shl_wrap($entry.to_u8_wrap()) - 1
-				length = $entry.shr_zf_wrap(16).to_u64()
-					+ $saved_bitbuf.bitwise_and(len_mask).shr_zf_wrap(len_codeword_bits)
+			len_codeword_bits = $entry.shr_zf_wrap(8).bitwise_and(255).to_u8_wrap()
+			len_mask = (1.U64).shl_wrap($entry.to_u8_wrap()) - 1
+			length = $entry.shr_zf_wrap(16).to_u64()
+				+ $saved_bitbuf.bitwise_and(len_mask).shr_zf_wrap(len_codeword_bits)
 
-				# The offset entry is looked up from the bits in hand. Whether a
-				# refill is needed before its extra bits is decided afterwards. The
-				# thresholds leave a table index of bits after the offset, for the
-				# preload below.
-				var $off_entry = (List.get(offset_table, $bitbuf.bitwise_and(255)) ?? 0)
-				if $off_entry.bitwise_and(Inflate.huffdec_exceptional) != 0 {
-					if $bitsleft.bitwise_and(255) < 38 {
-						word_x = U64.from_le_bytes(input, $in_next) ?? 0
-						$bitbuf = $bitbuf.bitwise_or(word_x.shl_wrap($bitsleft.to_u8_wrap()))
-						$in_next = $in_next + 7 - $bitsleft.shr_zf_wrap(3).bitwise_and(7)
-						$bitsleft = $bitsleft.bitwise_or(56)
-					} else {}
-					$bitbuf = $bitbuf.shr_zf_wrap(8)
-					$bitsleft = $bitsleft.minus_wrap(8)
-					osm = 1.U64.shl_wrap($off_entry.shr_zf_wrap(8).bitwise_and(63).to_u8_wrap()) - 1
-					osi = $off_entry.shr_zf_wrap(16).to_u64() + $bitbuf.bitwise_and(osm)
-					$off_entry = (List.get(offset_table, osi) ?? 0)
-				} else if $bitsleft.bitwise_and(255) < 31 {
-					word_r = U64.from_le_bytes(input, $in_next) ?? 0
-					$bitbuf = $bitbuf.bitwise_or(word_r.shl_wrap($bitsleft.to_u8_wrap()))
+			# The offset entry is looked up from the bits in hand. Whether a
+			# refill is needed before its extra bits is decided afterwards. The
+			# thresholds leave a table index of bits after the offset, for the
+			# preload below.
+			var $off_entry = (List.get(offset_table, $bitbuf.bitwise_and(255)) ?? 0)
+			if $off_entry.bitwise_and(Inflate.huffdec_exceptional) != 0 {
+				if $bitsleft.bitwise_and(255) < 38 {
+					word_x = U64.from_le_bytes(input, $in_next) ?? 0
+					$bitbuf = $bitbuf.bitwise_or(word_x.shl_wrap($bitsleft.to_u8_wrap()))
 					$in_next = $in_next + 7 - $bitsleft.shr_zf_wrap(3).bitwise_and(7)
 					$bitsleft = $bitsleft.bitwise_or(56)
 				} else {}
-				off_codeword_bits = $off_entry.shr_zf_wrap(8).bitwise_and(255).to_u8_wrap()
-				off_mask = 1.U64.shl_wrap($off_entry.to_u8_wrap()) - 1
-				offset = $off_entry.shr_zf_wrap(16).to_u64()
-					+ $bitbuf.bitwise_and(off_mask).shr_zf_wrap(off_codeword_bits)
-				$bitbuf = $bitbuf.shr_zf_wrap($off_entry.to_u8_wrap())
-				$bitsleft = $bitsleft.minus_wrap($off_entry.to_u64())
-
-				# The fast loop stops 24 bytes short of the input end, so every
-				# bit it has consumed is real and a bad offset is corrupt data.
-				out_len = List.len($out)
-				if offset > out_len - out_start or offset == 0 {
-					return Err(CorruptData)
-				} else {}
-
-				# Preload the next symbol and refill before the copy runs, so
-				# their latency hides under the copy's stores.
-				$entry = (List.get(litlen_table, $bitbuf.bitwise_and(litlen_mask)) ?? 0)
-				word2 = U64.from_le_bytes(input, $in_next) ?? 0
-				$bitbuf = $bitbuf.bitwise_or(word2.shl_wrap($bitsleft.to_u8_wrap()))
+				$bitbuf = $bitbuf.shr_zf_wrap(8)
+				$bitsleft = $bitsleft.minus_wrap(8)
+				osm = (1.U64).shl_wrap($off_entry.shr_zf_wrap(8).bitwise_and(63).to_u8_wrap()) - 1
+				osi = $off_entry.shr_zf_wrap(16).to_u64() + $bitbuf.bitwise_and(osm)
+				$off_entry = (List.get(offset_table, osi) ?? 0)
+			} else if $bitsleft.bitwise_and(255) < 31 {
+				word_r = U64.from_le_bytes(input, $in_next) ?? 0
+				$bitbuf = $bitbuf.bitwise_or(word_r.shl_wrap($bitsleft.to_u8_wrap()))
 				$in_next = $in_next + 7 - $bitsleft.shr_zf_wrap(3).bitwise_and(7)
 				$bitsleft = $bitsleft.bitwise_or(56)
-
-				$out = match List.append_range_within($out, out_len - offset, length) {
-					Ok(new_out) => new_out
-					Err(_) => return Err(CorruptData)
-				}
 			} else {}
+			off_codeword_bits = $off_entry.shr_zf_wrap(8).bitwise_and(255).to_u8_wrap()
+			off_mask = (1.U64).shl_wrap($off_entry.to_u8_wrap()) - 1
+			offset = $off_entry.shr_zf_wrap(16).to_u64()
+				+ $bitbuf.bitwise_and(off_mask).shr_zf_wrap(off_codeword_bits)
+			$bitbuf = $bitbuf.shr_zf_wrap($off_entry.to_u8_wrap())
+			$bitsleft = $bitsleft.minus_wrap($off_entry.to_u64())
+
+			# The fast loop stops 24 bytes short of the input end, so every
+			# bit it has consumed is real and a bad offset is corrupt data.
+			out_len = List.len($out)
+			if offset > out_len - out_start or offset == 0 {
+				return Err(CorruptData)
+			} else {}
+
+			# Preload the next symbol and refill before the copy runs, so
+			# their latency hides under the copy's stores.
+			$entry = (List.get(litlen_table, $bitbuf.bitwise_and(litlen_mask)) ?? 0)
+			word2 = U64.from_le_bytes(input, $in_next) ?? 0
+			$bitbuf = $bitbuf.bitwise_or(word2.shl_wrap($bitsleft.to_u8_wrap()))
+			$in_next = $in_next + 7 - $bitsleft.shr_zf_wrap(3).bitwise_and(7)
+			$bitsleft = $bitsleft.bitwise_or(56)
+
+			$out = match List.append_nonempty_range_within($out, out_len - offset, length.max(1)) {
+				Ok(new_out) => new_out
+				Err(_) => return Err(CorruptData)
+			}
 		}
 
 		# Careful loop: one symbol per iteration, for the tail of the input.
-		while $done == 0 {
+		while True {
 			if $bitsleft.bitwise_and(255) < 32 {
 				r = Inflate.refill(input, $in_next, $bitbuf, $bitsleft, $overread)?
 				$in_next = r.in_next
@@ -960,7 +976,7 @@ Inflate := [].{
 			$bitsleft = $bitsleft.minus_wrap($entry.to_u64())
 
 			if $entry.bitwise_and(Inflate.huffdec_subtable_pointer) != 0 {
-				sub_mask = 1.U64.shl_wrap($entry.shr_zf_wrap(8).bitwise_and(63).to_u8_wrap()) - 1
+				sub_mask = (1.U64).shl_wrap($entry.shr_zf_wrap(8).bitwise_and(63).to_u8_wrap()) - 1
 				sub_index = $entry.shr_zf_wrap(16).to_u64() + $bitbuf.bitwise_and(sub_mask)
 				$entry = List.get(litlen_table, sub_index) ?? 0
 				$saved_bitbuf = $bitbuf
@@ -975,7 +991,7 @@ Inflate := [].{
 			} else {
 				# Length: base plus extra bits, both packed in the entry.
 				len_codeword_bits = $entry.shr_zf_wrap(8).bitwise_and(255).to_u8_wrap()
-				len_mask = 1.U64.shl_wrap($entry.to_u8_wrap()) - 1
+				len_mask = (1.U64).shl_wrap($entry.to_u8_wrap()) - 1
 				length = $entry.shr_zf_wrap(16).to_u64()
 					+ $saved_bitbuf.bitwise_and(len_mask).shr_zf_wrap(len_codeword_bits)
 
@@ -993,12 +1009,12 @@ Inflate := [].{
 				if $off_entry.bitwise_and(Inflate.huffdec_exceptional) != 0 {
 					$bitbuf = $bitbuf.shr_zf_wrap(8)
 					$bitsleft = $bitsleft.minus_wrap(8)
-					off_sub_mask = 1.U64.shl_wrap($off_entry.shr_zf_wrap(8).bitwise_and(63).to_u8_wrap()) - 1
+					off_sub_mask = (1.U64).shl_wrap($off_entry.shr_zf_wrap(8).bitwise_and(63).to_u8_wrap()) - 1
 					off_sub_index = $off_entry.shr_zf_wrap(16).to_u64() + $bitbuf.bitwise_and(off_sub_mask)
 					$off_entry = List.get(offset_table, off_sub_index) ?? 0
 				} else {}
 				off_codeword_bits = $off_entry.shr_zf_wrap(8).bitwise_and(255).to_u8_wrap()
-				off_mask = 1.U64.shl_wrap($off_entry.to_u8_wrap()) - 1
+				off_mask = (1.U64).shl_wrap($off_entry.to_u8_wrap()) - 1
 				offset = $off_entry.shr_zf_wrap(16).to_u64()
 					+ $bitbuf.bitwise_and(off_mask).shr_zf_wrap(off_codeword_bits)
 				$bitbuf = $bitbuf.shr_zf_wrap($off_entry.to_u8_wrap())
@@ -1009,26 +1025,17 @@ Inflate := [].{
 					return Err(Inflate.bad_data($bitsleft, $overread))
 				} else {}
 
-
 				# The match is `length` bytes starting `offset` back in the
 				# output. Reading through freshly appended bytes is what
 				# makes an overlapping range repeat, exactly the copy
 				# `append_range_within` performs.
-				$out = match List.append_range_within($out, out_len - offset, length) {
+				$out = match List.append_nonempty_range_within($out, out_len - offset, length.max(1)) {
 					Ok(new_out) => new_out
 					Err(_) => return Err(CorruptData)
 				}
 			}
 		}
 
-		Ok({
-			in_next: $in_next,
-			bitbuf: $bitbuf,
-			bitsleft: $bitsleft.bitwise_and(255),
-			overread: $overread,
-			out: $out,
-			litlen: litlen_table,
-			offset: offset_table,
-		})
+		Ok(Inflate.finish($in_next, $bitbuf, $bitsleft, $overread, $out, litlen_table, offset_table))
 	}
 }

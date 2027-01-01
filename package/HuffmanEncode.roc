@@ -44,7 +44,11 @@ HuffmanEncode := [].{
 		v = List.get($a, base + subtree_idx - 1) ?? 0
 		var $parent_idx = subtree_idx
 		var $sifting = True
+		# Nothing in this loop's own body counts up or down, so this counter is what
+		# shows it ends: a checked step cannot be taken forever.
+		var $steps = 0.U64
 		while $sifting {
+			$steps = $steps + 1
 			child_idx0 = $parent_idx * 2
 			if child_idx0 > length {
 				$sifting = False
@@ -313,7 +317,7 @@ HuffmanEncode := [].{
 				Ok(next) => next
 				Err(_) => crash "HuffmanEncode.compute_length_counts: len_counts index out of bounds"
 			}
-			$node_plus_1 = node
+			$node_plus_1 = $node_plus_1 - 1
 		}
 		{ a: $a, len_counts: $len_counts }
 	}

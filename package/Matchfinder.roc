@@ -79,7 +79,7 @@ Matchfinder := [].{
 					return $len.plus_wrap(d.count_trailing_zero_bits().to_u64().shr_zf_wrap(3))
 				} else {
 				}
-				$len = $len.plus_wrap(8)
+				$len = $len + 8
 			}
 		} else {
 		}
@@ -91,12 +91,12 @@ Matchfinder := [].{
 				return $len.plus_wrap(d.count_trailing_zero_bits().to_u64().shr_zf_wrap(3))
 			} else {
 			}
-			$len = $len.plus_wrap(8)
+			$len = $len + 8
 		}
 
 		while $len < max_len
 			and (List.get(input, str_at.plus_wrap($len)) ?? 0) == (List.get(input, match_at.plus_wrap($len)) ?? 0) {
-			$len = $len.plus_wrap(1)
+			$len = $len + 1
 		}
 		$len
 	}

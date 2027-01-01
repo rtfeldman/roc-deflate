@@ -75,7 +75,11 @@ BlockOut := [].{
 		var $num_items = 0.U64
 		var $run_start = 0.U64
 
+		# Nothing in this loop's own body counts up or down, so this counter is what
+		# shows it ends: a checked step cannot be taken forever.
+		var $runs = 0.U64
 		while $run_start != num_lens {
+			$runs = $runs + 1
 			# Extend the run of equal lengths that starts here.
 			len = List.get(lens, $run_start) ?? 0
 			var $run_end = $run_start + 1
@@ -375,9 +379,11 @@ BlockOut := [].{
 		# store's length, so a checked add here would only put an
 		# overflow branch on every symbol.
 		var $seq_idx = 0.U64
-		var $writing = True
-		while $writing {
-			seq = List.get(seqs, $seq_idx) ?? { litrunlen_and_length: 0, offset: 0, offset_slot: 0 }
+		while True {
+			seq = match List.get(seqs, $seq_idx) {
+				Ok(found) => found
+				Err(_) => break
+			}
 			var $litrunlen = seq.litrunlen_and_length.bitwise_and(BlockOut.seq_litrunlen_mask).to_u64()
 			length = seq.litrunlen_and_length.shr_zf_wrap(BlockOut.seq_length_shift).to_u64()
 
@@ -412,7 +418,7 @@ BlockOut := [].{
 				}
 				$bitbuf = $bitbuf.shr_zf_wrap(n.shl_wrap(3).to_u8_wrap())
 				$bitcount = $bitcount.bitwise_and(7)
-				$litrunlen = $litrunlen.minus_wrap(4)
+				$litrunlen = $litrunlen - 4
 			}
 			if $litrunlen != 0 {
 				lit0 = (List.get(input, $in_next) ?? 0).to_u64()
@@ -447,31 +453,31 @@ BlockOut := [].{
 			}
 
 			if length == 0 {
-				$writing = False
+				break
 			} else {
-				# A whole match fits between flushes as well: the length
-				# codeword with its extra bits, the offset codeword, and the
-				# extra offset bits come to at most 47 bits.
-				offset = seq.offset.to_u64()
-				offset_slot = seq.offset_slot.to_u64().bitwise_and(31)
-				packed_len = List.get(packed_full, length) ?? 0
-				$bitbuf = $bitbuf.bitwise_or(packed_len.bitwise_and(0xFFFF_FFFF).shl_wrap($bitcount.to_u8_wrap()))
-				$bitcount = $bitcount.plus_wrap(packed_len.shr_zf_wrap(32))
-				packed_off = List.get(packed_offset, offset_slot) ?? 0
-				$bitbuf = $bitbuf.bitwise_or(packed_off.bitwise_and(0xFFFF).shl_wrap($bitcount.to_u8_wrap()))
-				$bitcount = $bitcount.plus_wrap(packed_off.shr_zf_wrap(16).bitwise_and(0xFF))
-				$bitbuf = $bitbuf.bitwise_or(offset.minus_wrap(packed_off.shr_zf_wrap(32)).shl_wrap($bitcount.to_u8_wrap()))
-				$bitcount = $bitcount.plus_wrap(packed_off.shr_zf_wrap(24).bitwise_and(0xFF))
-				n = $bitcount.shr_zf_wrap(3).bitwise_and(7)
-				$out = match $bitbuf.append_le_bytes_to($out, n.to_u8_wrap()) {
-					Ok(next) => next
-					Err(_) => crash "BlockOut.write_sequences: appended more than 8 bytes"
-				}
-				$bitbuf = $bitbuf.shr_zf_wrap(n.shl_wrap(3).to_u8_wrap())
-				$bitcount = $bitcount.bitwise_and(7)
-				$in_next = $in_next.plus_wrap(length)
-				$seq_idx = $seq_idx.plus_wrap(1)
 			}
+			# A whole match fits between flushes as well: the length
+			# codeword with its extra bits, the offset codeword, and the
+			# extra offset bits come to at most 47 bits.
+			offset = seq.offset.to_u64()
+			offset_slot = seq.offset_slot.to_u64().bitwise_and(31)
+			packed_len = List.get(packed_full, length) ?? 0
+			$bitbuf = $bitbuf.bitwise_or(packed_len.bitwise_and(0xFFFF_FFFF).shl_wrap($bitcount.to_u8_wrap()))
+			$bitcount = $bitcount.plus_wrap(packed_len.shr_zf_wrap(32))
+			packed_off = List.get(packed_offset, offset_slot) ?? 0
+			$bitbuf = $bitbuf.bitwise_or(packed_off.bitwise_and(0xFFFF).shl_wrap($bitcount.to_u8_wrap()))
+			$bitcount = $bitcount.plus_wrap(packed_off.shr_zf_wrap(16).bitwise_and(0xFF))
+			$bitbuf = $bitbuf.bitwise_or(offset.minus_wrap(packed_off.shr_zf_wrap(32)).shl_wrap($bitcount.to_u8_wrap()))
+			$bitcount = $bitcount.plus_wrap(packed_off.shr_zf_wrap(24).bitwise_and(0xFF))
+			n = $bitcount.shr_zf_wrap(3).bitwise_and(7)
+			$out = match $bitbuf.append_le_bytes_to($out, n.to_u8_wrap()) {
+				Ok(next) => next
+				Err(_) => crash "BlockOut.write_sequences: appended more than 8 bytes"
+			}
+			$bitbuf = $bitbuf.shr_zf_wrap(n.shl_wrap(3).to_u8_wrap())
+			$bitcount = $bitcount.bitwise_and(7)
+			$in_next = $in_next.plus_wrap(length)
+			$seq_idx = $seq_idx + 1
 		}
 
 		{ out: $out, bitbuf: $bitbuf, bitcount: $bitcount }
@@ -567,14 +573,11 @@ BlockOut := [].{
 		if best_cost == uncompressed_cost {
 			# Uncompressed. DEFLATE caps a stored block at 65535 bytes, so a
 			# longer flush becomes several blocks.
-			var $storing = True
-			while $storing {
-				remaining = in_end - $in_next
-				len = remaining.min(65535)
-				bfinal = if remaining <= 65535 { is_final } else { 0 }
-
-				# The header is three bits, then the stream aligns to a byte.
-				$out = List.append($out, bfinal.shl_wrap($bitcount.to_u8_wrap()).bitwise_or($bitbuf).to_u8_wrap())
+			# Every stored block but the last is full, so the loop steps by a
+			# constant. The header is three bits, then the stream aligns to a
+			# byte.
+			while in_end - $in_next > 65535 {
+				$out = List.append($out, $bitbuf.to_u8_wrap())
 				if $bitcount > 5 {
 					$out = List.append($out, 0)
 				} else {
@@ -582,21 +585,31 @@ BlockOut := [].{
 				$bitbuf = 0
 				$bitcount = 0
 
-				$out = match len.append_le_bytes_to($out, 2) {
+				$out = match 0x0000_FFFF.U64.append_le_bytes_to($out, 4) {
 					Ok(next) => next
 					Err(_) => crash "BlockOut.flush_block: appended more than 8 bytes"
 				}
-				$out = match len.bitwise_not().append_le_bytes_to($out, 2) {
-					Ok(next) => next
-					Err(_) => crash "BlockOut.flush_block: appended more than 8 bytes"
-				}
-				$out = List.append_sublist($out, input, { start: $in_next, len })
-				$in_next = $in_next + len
-				if $in_next == in_end {
-					$storing = False
-				} else {
-				}
+				$out = List.append_sublist($out, input, { start: $in_next, len: 65535 })
+				$in_next = $in_next + 65535
 			}
+			len = in_end - $in_next
+			$out = List.append($out, is_final.shl_wrap($bitcount.to_u8_wrap()).bitwise_or($bitbuf).to_u8_wrap())
+			if $bitcount > 5 {
+				$out = List.append($out, 0)
+			} else {
+			}
+			$bitbuf = 0
+			$bitcount = 0
+
+			$out = match len.append_le_bytes_to($out, 2) {
+				Ok(next) => next
+				Err(_) => crash "BlockOut.flush_block: appended more than 8 bytes"
+			}
+			$out = match len.bitwise_not().append_le_bytes_to($out, 2) {
+				Ok(next) => next
+				Err(_) => crash "BlockOut.flush_block: appended more than 8 bytes"
+			}
+			$out = List.append_sublist($out, input, { start: $in_next, len })
 			{
 				out: $out,
 				bitbuf: $bitbuf,
@@ -700,7 +713,7 @@ BlockOut := [].{
 			# of the block back to its start.
 			items_top = List.len(items).minus_wrap(1)
 			var $item_at = if use_items == 1 { 0.U64 } else { block_length }
-			while $item_at != block_length {
+			while $item_at < block_length {
 				item = List.get(items, items_top.minus_wrap($item_at)) ?? 0
 				length = item.bitwise_and(0x1FF).to_u64()
 				payload = item.shr_zf_wrap(9).to_u64()
@@ -716,6 +729,7 @@ BlockOut := [].{
 					}
 					$bitbuf = $bitbuf.shr_zf_wrap(n.shl_wrap(3).to_u8_wrap())
 					$bitcount = $bitcount.bitwise_and(7)
+					$item_at = $item_at + 1
 				} else {
 					offset_slot = DeflateTables.offset_slot(payload)
 					$bitbuf = $bitbuf.bitwise_or((List.get(full_codewords, length) ?? 0).to_u64().shl_wrap($bitcount.to_u8_wrap()))
@@ -731,8 +745,10 @@ BlockOut := [].{
 					}
 					$bitbuf = $bitbuf.shr_zf_wrap(n.shl_wrap(3).to_u8_wrap())
 					$bitcount = $bitcount.bitwise_and(7)
+					# A match is at least three bytes. Stepping by one and then by
+					# the rest is what shows the walk always moves forward.
+					$item_at = $item_at + 1 + length.minus_wrap(1)
 				}
-				$item_at = $item_at.plus_wrap(length)
 			}
 
 			if use_items == 0 {

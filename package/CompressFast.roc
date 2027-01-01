@@ -45,8 +45,12 @@ CompressFast := [].{
 		# the run terminator, and clearing the list afterwards keeps the capacity.
 		var $seqs = List.with_capacity(CompressFast.fast_seq_store_length + 1)
 
-		var $blocking = 1.U64
-		while $blocking == 1 {
+		var $blocking = True
+		# A block may end without the cursor having moved by a checked step, so this
+		# counter is what shows the loop ends: a checked step cannot be taken forever.
+		var $blocks = 0.U64
+		while $blocking {
+			$blocks = $blocks + 1
 			in_block_begin = $in_next
 			in_max_block_end = CompressLazy.choose_max_block_end(
 				$in_next,
@@ -68,10 +72,14 @@ CompressFast := [].{
 			# the input end, a match is at least three bytes, and every run length
 			# and symbol count stays below the block length, so a checked add or
 			# subtract here would only put an overflow branch on every position.
-			var $in_block = 1.U64
-			while $in_block == 1 {
+			# A block is never empty. Saying that the cursor starts before the block's
+			# end lets the checked cursor steps below drop their overflow tests.
+			if $in_next >= in_max_block_end {
+				crash "CompressFast.compress: a block must hold at least one byte"
+			} else {
+			}
+			while True {
 				remaining = in_end.minus_wrap($in_next)
-				var $searched = 1.U64
 				if remaining < DeflateTables.max_match_len {
 					$max_len = remaining
 					if $max_len < HtMatchfinder.required_nbytes {
@@ -84,63 +92,59 @@ CompressFast := [].{
 								Ok(next) => next
 								Err(_) => crash "CompressFast.compress: freqs_litlen index out of bounds"
 							}
-							$in_next = $in_next.plus_wrap(1)
-							$left = $left.minus_wrap(1)
+							$in_next = $in_next + 1
+							$left = $left - 1
 						}
-						$searched = 0
-						$in_block = 0
+						break
 					} else {
 						$nice_len = $nice_len.min($max_len)
 					}
 				} else {
 				}
 
-				if $searched == 1 {
-					found = HtMatchfinder.longest_match($tab, $base, $nh, input, $in_next, $max_len, $nice_len)
-					$tab = found.hash_tab
-					$base = found.in_cur_base
-					$nh = found.next_hash
+				found = HtMatchfinder.longest_match($tab, $base, $nh, input, $in_next, $max_len, $nice_len)
+				$tab = found.hash_tab
+				$base = found.in_cur_base
+				$nh = found.next_hash
 
-					if found.length != 0 {
-						length_slot = DeflateTables.length_slot(found.length)
-						offset_slot = DeflateTables.offset_slot(found.offset)
-						litlen_sym = DeflateTables.first_len_sym.plus_wrap(length_slot)
-						litlen_sym_count = (List.get($freqs_litlen, litlen_sym) ?? 0).plus_wrap(1)
-						$freqs_litlen = match List.set($freqs_litlen, litlen_sym, litlen_sym_count) {
-							Ok(next) => next
-							Err(_) => crash "CompressFast.compress: freqs_litlen index out of bounds"
-						}
-						offset_slot_count = (List.get($freqs_offset, offset_slot) ?? 0).plus_wrap(1)
-						$freqs_offset = match List.set($freqs_offset, offset_slot, offset_slot_count) {
-							Ok(next) => next
-							Err(_) => crash "CompressFast.compress: freqs_offset index out of bounds"
-						}
-						$seqs = List.append($seqs, {
-							litrunlen_and_length: $in_next.minus_wrap($run_start).to_u32_wrap().bitwise_or(found.length.to_u32_wrap().shl_wrap(BlockOut.seq_length_shift)),
-							offset: found.offset.to_u16_wrap(),
-							offset_slot: offset_slot.to_u16_wrap(),
-						})
-
-						skipped = HtMatchfinder.skip_bytes($tab, $base, $nh, input, $in_next.plus_wrap(1), in_end, found.length.minus_wrap(1))
-						$tab = skipped.hash_tab
-						$base = skipped.in_cur_base
-						$nh = skipped.next_hash
-						$in_next = $in_next.plus_wrap(found.length)
-						$run_start = $in_next
-					} else {
-						lit = (List.get(input, $in_next) ?? 0).to_u64()
-						lit_count = (List.get($freqs_litlen, lit) ?? 0).plus_wrap(1)
-						$freqs_litlen = match List.set($freqs_litlen, lit, lit_count) {
-							Ok(next) => next
-							Err(_) => crash "CompressFast.compress: freqs_litlen index out of bounds"
-						}
-						$in_next = $in_next.plus_wrap(1)
+				if found.length != 0 {
+					length_slot = DeflateTables.length_slot(found.length)
+					offset_slot = DeflateTables.offset_slot(found.offset)
+					litlen_sym = DeflateTables.first_len_sym.plus_wrap(length_slot)
+					litlen_sym_count = (List.get($freqs_litlen, litlen_sym) ?? 0).plus_wrap(1)
+					$freqs_litlen = match List.set($freqs_litlen, litlen_sym, litlen_sym_count) {
+						Ok(next) => next
+						Err(_) => crash "CompressFast.compress: freqs_litlen index out of bounds"
 					}
-
-					if $in_next >= in_max_block_end or List.len($seqs) >= CompressFast.fast_seq_store_length {
-						$in_block = 0
-					} else {
+					offset_slot_count = (List.get($freqs_offset, offset_slot) ?? 0).plus_wrap(1)
+					$freqs_offset = match List.set($freqs_offset, offset_slot, offset_slot_count) {
+						Ok(next) => next
+						Err(_) => crash "CompressFast.compress: freqs_offset index out of bounds"
 					}
+					$seqs = List.append($seqs, {
+						litrunlen_and_length: $in_next.minus_wrap($run_start).to_u32_wrap().bitwise_or(found.length.to_u32_wrap().shl_wrap(BlockOut.seq_length_shift)),
+						offset: found.offset.to_u16_wrap(),
+						offset_slot: offset_slot.to_u16_wrap(),
+					})
+
+					skipped = HtMatchfinder.skip_bytes($tab, $base, $nh, input, $in_next.plus_wrap(1), in_end, found.length.minus_wrap(1))
+					$tab = skipped.hash_tab
+					$base = skipped.in_cur_base
+					$nh = skipped.next_hash
+					$in_next = $in_next + found.length
+					$run_start = $in_next
+				} else {
+					lit = (List.get(input, $in_next) ?? 0).to_u64()
+					lit_count = (List.get($freqs_litlen, lit) ?? 0).plus_wrap(1)
+					$freqs_litlen = match List.set($freqs_litlen, lit, lit_count) {
+						Ok(next) => next
+						Err(_) => crash "CompressFast.compress: freqs_litlen index out of bounds"
+					}
+					$in_next = $in_next + 1
+				}
+
+				if $in_next >= in_max_block_end or List.len($seqs) >= CompressFast.fast_seq_store_length {
+					break
 				} else {
 				}
 			}
@@ -203,7 +207,7 @@ CompressFast := [].{
 			$s_offset_codewords = flushed.static_offset_codewords
 
 			if $in_next == in_end {
-				$blocking = 0
+				$blocking = False
 			} else {
 			}
 		}

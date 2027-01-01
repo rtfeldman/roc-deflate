@@ -135,28 +135,27 @@ store_uncompressed = |input| {
 		$out
 	} else {
 		var $in_next = 0.U64
-		var $storing = 1.U64
-		while $storing == 1 {
-			remaining = in_end - $in_next
-			len = remaining.min(65535)
-			bfinal = if remaining <= 65535 { 1.U64 } else { 0 }
-			$out = List.append($out, bfinal.to_u8_wrap())
-			$out = match len.append_le_bytes_to($out, 2) {
+		# Every block but the last is full, so the loop steps by a constant.
+		while in_end - $in_next > 65535 {
+			$out = List.append($out, 0)
+			$out = match 0x0000_FFFF.U64.append_le_bytes_to($out, 4) {
 				Ok(next) => next
 				Err(_) => crash "Deflate.store_uncompressed: appended more than 8 bytes"
 			}
-			$out = match len.bitwise_not().append_le_bytes_to($out, 2) {
-				Ok(next) => next
-				Err(_) => crash "Deflate.store_uncompressed: appended more than 8 bytes"
-			}
-			$out = List.append_sublist($out, input, { start: $in_next, len })
-			$in_next = $in_next + len
-			if $in_next == in_end {
-				$storing = 0
-			} else {
-			}
+			$out = List.append_sublist($out, input, { start: $in_next, len: 65535 })
+			$in_next = $in_next + 65535
 		}
-		$out
+		len = in_end - $in_next
+		$out = List.append($out, 1)
+		$out = match len.append_le_bytes_to($out, 2) {
+			Ok(next) => next
+			Err(_) => crash "Deflate.store_uncompressed: appended more than 8 bytes"
+		}
+		$out = match len.bitwise_not().append_le_bytes_to($out, 2) {
+			Ok(next) => next
+			Err(_) => crash "Deflate.store_uncompressed: appended more than 8 bytes"
+		}
+		List.append_sublist($out, input, { start: $in_next, len })
 	}
 }
 

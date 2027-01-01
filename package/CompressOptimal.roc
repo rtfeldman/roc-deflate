@@ -493,9 +493,9 @@ CompressOptimal := [].{
 								.bitwise_or(offset.to_u32_wrap().shl_wrap(CompressOptimal.optimum_offset_shift))
 						} else {
 						}
-						$k = $k.plus_wrap(1)
+						$k = $k + 1
 					}
-					$m = $m.plus_wrap(1)
+					$m = $m + 1
 				}
 				$cp = $cp.minus_wrap(num_matches)
 			} else {
@@ -529,7 +529,7 @@ CompressOptimal := [].{
 		var $freqs_offset = List.repeat(0.U32, DeflateTables.num_offset_syms)
 		top = CompressOptimal.node_top(block_length)
 		var $at = 0.U64
-		while $at != block_length {
+		while $at < block_length {
 			item = List.get(node_item, top.minus_wrap($at)) ?? 0
 			length = item.bitwise_and(CompressOptimal.optimum_len_mask).to_u64()
 			offset = item.shr_zf_wrap(CompressOptimal.optimum_offset_shift).to_u64()
@@ -539,6 +539,7 @@ CompressOptimal := [].{
 					Ok(next) => next
 					Err(_) => crash "CompressOptimal.tally_and_build_codes: freqs_litlen index out of bounds"
 				}
+				$at = $at + 1
 			} else {
 				sym = DeflateTables.first_len_sym + DeflateTables.length_slot(length)
 				sym_count = (List.get($freqs_litlen, sym) ?? 0) + 1
@@ -552,8 +553,10 @@ CompressOptimal := [].{
 					Ok(next) => next
 					Err(_) => crash "CompressOptimal.tally_and_build_codes: freqs_offset index out of bounds"
 				}
+				# A match is at least three bytes. Stepping by one and then by the
+				# rest is what shows the walk always moves forward.
+				$at = $at + 1 + length.minus_wrap(1)
 			}
-			$at = $at + length
 		}
 		$freqs_litlen = match List.set($freqs_litlen, DeflateTables.end_of_block,
 			(List.get($freqs_litlen, DeflateTables.end_of_block) ?? 0) + 1) {
@@ -741,8 +744,8 @@ CompressOptimal := [].{
 		var $nice_len = params.nice_match_length.min(DeflateTables.max_match_len)
 		var $prev_block_used_only_literals = 0.U64
 
-		var $blocking = 1.U64
-		while $blocking == 1 {
+		var $blocking = True
+		while $blocking {
 			# Starting a new block.
 			in_max_block_end = CompressLazy.choose_max_block_end(
 				$in_block_begin,
@@ -750,8 +753,8 @@ CompressOptimal := [].{
 				CompressLazy.soft_max_block_length,
 			)
 			var $prev_end_block_check = 0.U64
-			var $have_prev_end_block_check = 0.U64
-			var $change_detected = 0.U64
+			var $have_prev_end_block_check = False
+			var $change_detected = False
 			var $next_observation = $in_next
 
 			# The near-optimal parse does not itself respect a minimum match
@@ -772,8 +775,8 @@ CompressOptimal := [].{
 					)
 				}
 
-			var $in_block = 1.U64
-			while $in_block == 1 {
+			var $in_block = True
+			while $in_block {
 				remaining = in_end.minus_wrap($in_next)
 
 				if $in_next == $in_next_slide {
@@ -866,7 +869,7 @@ CompressOptimal := [].{
 					Ok(next) => next
 					Err(_) => crash "CompressOptimal.compress: cache_off index out of bounds"
 				}
-				$in_next = $in_next.plus_wrap(1)
+				$in_next = $in_next + 1
 				$cache_ptr = $cache_ptr.plus_wrap(1)
 
 				# After a very long match, cache no matches for the bytes it
@@ -875,7 +878,7 @@ CompressOptimal := [].{
 				# filling the cache with matches nothing will choose.
 				if $best_len >= DeflateTables.min_match_len and $best_len >= $nice_len {
 					var $skip = $best_len.minus_wrap(1)
-					while $skip != 0 {
+					while $skip != 0 and $in_next < in_end {
 						remaining2 = in_end.minus_wrap($in_next)
 						if $in_next == $in_next_slide {
 							$tab3 = Matchfinder.rebase_nodes($tab3)
@@ -918,21 +921,21 @@ CompressOptimal := [].{
 							Ok(next) => next
 							Err(_) => crash "CompressOptimal.compress: cache_off index out of bounds"
 						}
-						$in_next = $in_next.plus_wrap(1)
+						$in_next = $in_next + 1
 						$cache_ptr = $cache_ptr.plus_wrap(1)
-						$skip = $skip.minus_wrap(1)
+						$skip = $skip - 1
 					}
 				} else {
 				}
 
 				if $in_next >= in_max_block_end or $cache_ptr >= CompressOptimal.match_cache_length {
-					$in_block = 0
+					$in_block = False
 				} else if $num_new_observations >= CompressLazy.observations_per_block_check
 					and $in_next.minus_wrap($in_block_begin) >= CompressLazy.min_block_length
 					and in_end.minus_wrap($in_next) >= CompressLazy.min_block_length {
 					if CompressLazy.do_end_block_check($new_observations, $observations, $num_new_observations, $num_observations, $in_next.minus_wrap($in_block_begin)) == 1 {
-						$change_detected = 1
-						$in_block = 0
+						$change_detected = True
+						$in_block = False
 					} else {
 						ms = CompressLazy.merge_observations($new_observations, $observations, $num_new_observations, $num_observations)
 						$new_observations = ms.new_observations
@@ -943,7 +946,7 @@ CompressOptimal := [].{
 						$match_len_freqs = merged.total
 						$new_match_len_freqs = merged.fresh
 						$prev_end_block_check = $in_next
-						$have_prev_end_block_check = 1
+						$have_prev_end_block_check = True
 					}
 				} else {
 				}
@@ -954,7 +957,7 @@ CompressOptimal := [].{
 			var $is_final = if $in_next == in_end { 1.U64 } else { 0 }
 			var $cache_end = $cache_ptr
 			var $rewound = 0.U64
-			if $change_detected == 1 and $have_prev_end_block_check == 1 {
+			if $change_detected and $have_prev_end_block_check {
 				# The block is ending because a recent stretch of data differs
 				# from the rest of it. Ending at the current position would put
 				# that stretch in this block. There is time here to do better,
@@ -1067,8 +1070,8 @@ CompressOptimal := [].{
 			var $best_true_cost = 0xFFFFFFFFFFFFFFFF.U64
 			var $true_cost = 0.U64
 			var $passes_remaining = params.max_optim_passes
-			var $optimizing = 1.U64
-			while $optimizing == 1 {
+			var $optimizing = True
+			while $optimizing {
 				path = CompressOptimal.find_min_cost_path(
 					block_length,
 					$cache_len,
@@ -1102,7 +1105,7 @@ CompressOptimal := [].{
 				if $true_cost + params.min_improvement_to_continue > $best_true_cost {
 					# Barely an improvement, so further passes are unlikely to
 					# find one either.
-					$optimizing = 0
+					$optimizing = False
 				} else {
 					$best_true_cost = $true_cost
 					$saved_literal = $cost_literal
@@ -1120,7 +1123,7 @@ CompressOptimal := [].{
 					$cost_offset_slot = from_codes.offset_slot
 					$passes_remaining = $passes_remaining - 1
 					if $passes_remaining == 0 {
-						$optimizing = 0
+						$optimizing = False
 					} else {
 					}
 				}
@@ -1266,7 +1269,7 @@ CompressOptimal := [].{
 			$prev_observations = $observations
 			$prev_num_observations = $num_observations
 
-			if $change_detected == 1 and $have_prev_end_block_check == 1 {
+			if $change_detected and $have_prev_end_block_check {
 				# Move the positions that were rewound back to the front of the
 				# cache, since they belong to the block now starting.
 				var $k = 0.U64
@@ -1302,7 +1305,7 @@ CompressOptimal := [].{
 			}
 
 			if $in_next == in_end {
-				$blocking = 0
+				$blocking = False
 			} else {
 			}
 		}
